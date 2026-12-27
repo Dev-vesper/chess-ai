@@ -1,7 +1,13 @@
-import time, argparse
+import sys, time, argparse
 import numpy as np
 from policy.chessnet import MLP, Adam
 from policy.encoding import N_FEATURES, make_mask
+from policy.torchnet import resolve_device, device_label
+
+for _stream in (sys.stdout, sys.stderr):        # Windows consoles default to cp1252
+    _reconf = getattr(_stream, "reconfigure", None)
+    if _reconf is not None:
+        _reconf(encoding="utf-8", errors="replace")
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--hidden", type=int, default=128)
@@ -16,7 +22,16 @@ ap.add_argument("--val_ratio", type=float, default=0.15,
                 help="نسبت بازی‌های val (بر اساس game id)")
 ap.add_argument("--flush", type=int, default=1)
 ap.add_argument("--out", default="model.npz")
+ap.add_argument("--device", default="auto",
+                help="auto | numpy | cpu | dml | cuda  "
+                     "(auto prefers DirectML for AMD/any DX12 GPU, then CUDA, then NumPy)")
 a = ap.parse_args()
+
+backend = resolve_device(a.device)
+if backend != "numpy":
+    import torch
+    from policy.torchnet import TorchMLP, TorchAdam
+    torch.manual_seed(a.seed)          # seeds dropout RNG on CPU/CUDA/DirectML
 
 TINY = np.finfo(np.float32).tiny
 FLUSH_TH = 1e-30
@@ -67,11 +82,25 @@ def evaluate_dataset(net, idx):
     return loss / n, top1 / n, top3 / n, early[0] / max(early[1], 1), late[0] / max(late[1], 1)
 
 def count_denormals(state):
-    return sum(int(((np.abs(v) < TINY) & (v != 0)).sum()) for v in state.values())
+    total = 0
+    for v in state.values():
+        if isinstance(v, np.ndarray):
+            total += int(((np.abs(v) < TINY) & (v != 0)).sum())
+        else:                                   # torch tensor on the compute device
+            total += int(((v.abs() < TINY) & (v != 0)).sum().item())
+    return total
 
 def flush_small(state):
     for v in state.values():
-        v[np.abs(v) < FLUSH_TH] = 0.0
+        if isinstance(v, np.ndarray):
+            v[np.abs(v) < FLUSH_TH] = 0.0
+        else:
+            v.masked_fill_(v.abs() < FLUSH_TH, 0.0)
+
+def snapshot_params(net):
+    if backend == "numpy":
+        return {k: v.copy() for k, v in net.params.items()}
+    return net.state_dict_numpy()
 
 # ---------- baselines ----------
 mask_va = make_mask(L[va])
@@ -85,17 +114,24 @@ e = PLY[va] <= 10
 print(f"baseline random-legal : top1 {base_rand_acc:.3f} | loss {base_rand_loss:.3f}")
 print(f"baseline most-frequent: top1 {base_freq_acc:.3f} "
       f"(opening {np.mean((pred_freq==Y[va])[e]):.3f}, later {np.mean((pred_freq==Y[va])[~e]):.3f})")
-print(f"flush denormals: {'ON' if a.flush else 'OFF'}\n")
+print(f"flush denormals: {'ON' if a.flush else 'OFF'}")
+print(f"device: {device_label(backend)}\n")
 
 # ---------- آموزش ----------
-net = MLP(N_FEATURES, a.hidden, seed=a.seed)
-opt = Adam(net.params, lr=a.lr)
+if backend == "numpy":
+    net = MLP(N_FEATURES, a.hidden, seed=a.seed)
+    opt = Adam(net.params, lr=a.lr)
+else:
+    net = TorchMLP(N_FEATURES, a.hidden, seed=a.seed, device=backend)
+    opt = TorchAdam(net.params, lr=a.lr)
 
 best_vl, best_params, bad = 1e9, None, 0   # early stop بر اساس val loss (نه top1)
 
 for ep in range(1, a.epochs + 1):
     t0 = time.time()
     rng = np.random.default_rng(a.seed + ep)
+    if backend != "numpy":
+        torch.manual_seed(a.seed + ep)
     order = rng.permutation(tr)
     tot = 0.0; nb = 0
     for s in range(0, len(order), a.batch):
@@ -115,17 +151,20 @@ for ep in range(1, a.epochs + 1):
           f"| denormals m:{den_m} v:{den_v}")
 
     if vl < best_vl:
-        best_vl, best_params, bad = vl, {k: v.copy() for k, v in net.params.items()}, 0
+        best_vl, best_params, bad = vl, snapshot_params(net), 0
     else:
         bad += 1
         if bad >= a.patience:
             print("early stop"); break
 
-net.params.update(best_params)
+if backend == "numpy":
+    net.params.update(best_params)
+else:
+    net.load_params(best_params)
 tl, t1, t3, _, _ = evaluate_dataset(net, tr)
 vl, v1, v3, ve, vlate = evaluate_dataset(net, va)
 print("\n=== نتیجه‌ی بهترین مدل (بر اساس val loss) ===")
 print(f"train: loss {tl:.3f} top1 {t1:.3f} top3 {t3:.3f}")
 print(f"val  : loss {vl:.3f} top1 {v1:.3f} top3 {v3:.3f}  "
       f"(opening ≤10: {ve:.3f} | later: {vlate:.3f})")
-np.savez(a.out, **net.params)
+np.savez(a.out, **snapshot_params(net))
