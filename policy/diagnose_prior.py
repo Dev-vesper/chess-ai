@@ -1,14 +1,28 @@
 """Inspect model prior calibration on the starting position."""
+import argparse
+import sys
 import numpy as np
 import chess
 
 from policy.encoding import (encode, legal_indices, make_mask, move_from_index,
                              view_for_turn)
 from policy.inference import load_model
+from policy.torchnet import resolve_device, device_label
 
 
 def main():
-    net = load_model()
+    _reconf = getattr(sys.stdout, "reconfigure", None)
+    if _reconf is not None:
+        _reconf(encoding="utf-8", errors="replace")
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", default="model.npz")
+    ap.add_argument("--device", default="auto",
+                    help="auto | numpy | cpu | dml | cuda  (auto uses DirectML when available)")
+    a = ap.parse_args()
+
+    backend = resolve_device(a.device)
+    net = load_model(a.model, device=backend)
+    print(f"device: {device_label(backend)}")
     board = chess.Board()
     view, _ = view_for_turn(board)
     x = encode(view).astype(np.float32).reshape(1, -1)

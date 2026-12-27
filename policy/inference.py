@@ -4,15 +4,21 @@ import numpy as np
 from policy.chessnet import MLP
 from policy.encoding import (N_FEATURES, encode, legal_indices, make_mask,
                              map_move, move_index, view_for_turn)
+from policy.torchnet import resolve_device
 
 
-def load_model(path="model.npz"):
+def load_model(path="model.npz", device="numpy"):
+    """Load model.npz for the chosen backend: 'numpy' (default), 'cpu', 'dml', 'cuda', 'auto'."""
+    backend = resolve_device(device)
     d = np.load(path)
     params = {k: d[k] for k in d.files}
     w1 = params["W1"]
     assert w1.shape[0] == N_FEATURES, \
         f"model W1 has {w1.shape[0]} inputs, expected {N_FEATURES}. "
-    return MLP.from_params(params)
+    if backend == "numpy":
+        return MLP.from_params(params)
+    from policy.torchnet import TorchMLP
+    return TorchMLP.from_params(params, device=backend)
 
 
 def get_policy(net, board):

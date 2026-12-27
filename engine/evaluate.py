@@ -1,7 +1,7 @@
 """Eval با دو فاز (mid/end) + mobility سریع + hanging + king safety."""
 import chess
 
-from engine.terminal import MATE, is_eval_draw
+from engine.terminal import MATE, is_eval_draw, is_eval_draw_fast
 
 PIECE_VALUES = {
     chess.PAWN: 100, chess.KNIGHT: 320, chess.BISHOP: 330,
@@ -162,12 +162,17 @@ def eval_white(board, full=True):
     return score
 
 
-def eval_negamax(board, full=True):
-    if board.is_checkmate():
-        return -MATE
-    if is_eval_draw(board):
-        return 0
+def eval_static(board, full=True):
+    """Side-to-move evaluation without terminal/draw checks."""
     s = eval_white(board, full=full)
     if board.is_check():
         s += 30 if board.turn == chess.BLACK else -30
     return s if board.turn == chess.WHITE else -s
+
+
+def eval_negamax(board, full=True, rep=None):
+    if board.is_checkmate():
+        return -MATE
+    if is_eval_draw(board) if rep is None else is_eval_draw_fast(board, rep):
+        return 0
+    return eval_static(board, full=full)
